@@ -1,0 +1,578 @@
+## 🚀 Starting Implementation
+
+### **Plan Overview:**
+**Phase 1**: Backend (Database models + 20+ API endpoints)
+**Phase 2**: Frontend (3 complete modules with routing)
+**Phase 3**: Testing & Seed Data
+
+Let me start with **Backend Development**:
+Action: file_editor create /app/backend/server.py --file-text "from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from dotenv import load_dotenv
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+import os
+import logging
+from pathlib import Path
+from pydantic import BaseModel, Field, EmailStr, ConfigDict
+from typing import List, Optional
+import uuid
+from datetime import datetime, timezone, timedelta
+import bcrypt
+import jwt
+import base64
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+# MongoDB connection
+mongo_url = os.environ['MONGO_URL']
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ['DB_NAME']]
+
+# JWT Configuration
+SECRET_KEY = os.environ.get('JWT_SECRET_KEY', 'your-secret-key-change-in-production')
+ALGORITHM = \"HS256\"
+ACCESS_TOKEN_EXPIRE_HOURS = 24
+
+# Security
+security = HTTPBearer()
+
+# Create the main app
+app = FastAPI(title=\"Medicine Finder API\")
+api_router = APIRouter(prefix=\"/api\")
+
+# ==================== MODELS ====================
+
+# User Models
+class UserBase(BaseModel):
+    name: str
+    email: EmailStr
+    phone: str
+    role: str = \"customer\"  # customer, pharmacy, admin
+    city: str = \"Meerut\"
+
+class UserRegister(UserBase):
+    password: str
+
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
+
+class User(UserBase):
+    model_config = ConfigDict(extra=\"ignore\")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class UserResponse(BaseModel):
+    id: str
+    name: str
+    email: str
+    phone: str
+    role: str
+    city: str
+
+# Store Models
+class StoreBase(BaseModel):
+    store_name: str
+    owner_name: str
+    email: EmailStr
+    phone: str
+    address: str
+    city: str = \"Meerut\"
+    latitude: float = 29.0  # Mock coordinates
+    longitude: float = 77.0
+    license_no: str
+
+class StoreCreate(StoreBase):
+    password: str
+
+class Store(StoreBase):
+    model_config = ConfigDict(extra=\"ignore\")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    is_active: bool = False
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+# Medicine Models
+class MedicineBase(BaseModel):
+    name: str
+    salt_composition: str
+    category: str  # Fever, Pain, Diabetes, BP, etc.
+    brand: str
+    rx_required: bool = False
+
+class Medicine(MedicineBase):
+    model_config = ConfigDict(extra=\"ignore\")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+# Inventory Models
+class InventoryBase(BaseModel):
+    medicine_id: str
+    price: float
+    mrp: float
+    stock_qty: int
+
+class InventoryCreate(InventoryBase):
+    pass
+
+class Inventory(InventoryBase):
+    model_config = ConfigDict(extra=\"ignore\")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    store_id: str
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+# Order Models
+class OrderCreate(BaseModel):
+    store_id: str
+    medicine_id: str
+    quantity: int = 1
+    order_type: str = \"call\"  # call, whatsapp, delivery
+    prescription_url: Optional[str] = None
+
+class Order(BaseModel):
+    model_config = ConfigDict(extra=\"ignore\")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    store_id: str
+    medicine_id: str
+    quantity: int
+    order_type: str
+    prescription_url: Optional[str] = None
+    status: str = \"pending\"  # pending, accepted, rejected, completed, cancelled
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+# ==================== AUTH HELPERS ====================
+
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+
+def verify_password(password: str, hashed: str) -> bool:
+    return bcrypt.checkpw(password.encode('utf-8'), hashed.encode('utf-8'))
+
+def create_access_token(data: dict) -> str:
+    to_encode = data.copy()
+    expire = datetime.now(timezone.utc) + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS)
+    to_encode.update({\"exp\": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    try:
+        token = credentials.credentials
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id = payload.get(\"sub\")
+        if user_id is None:
+            raise HTTPException(status_code=401, detail=\"Invalid authentication credentials\")
+        
+        user = await db.users.find_one({\"id\": user_id}, {\"_id\": 0, \"password_hash\": 0})
+        if user is None:
+            raise HTTPException(status_code=401, detail=\"User not found\")
+        return user
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail=\"Token expired\")
+    except jwt.JWTError:
+        raise HTTPException(status_code=401, detail=\"Invalid token\")
+
+# ==================== AUTH ENDPOINTS ====================
+
+@api_router.post(\"/auth/register\")
+async def register(user_data: UserRegister):
+    # Check if user exists
+    existing = await db.users.find_one({\"email\": user_data.email})
+    if existing:
+        raise HTTPException(status_code=400, detail=\"Email already registered\")
+    
+    # Create user
+    user = User(**user_data.model_dump(exclude={\"password\"}))
+    user_dict = user.model_dump()
+    user_dict['password_hash'] = hash_password(user_data.password)
+    user_dict['created_at'] = user_dict['created_at'].isoformat()
+    
+    await db.users.insert_one(user_dict)
+    
+    # Create token
+    token = create_access_token({\"sub\": user.id, \"role\": user.role})
+    
+    return {
+        \"user\": UserResponse(**user.model_dump()),
+        \"token\": token
+    }
+
+@api_router.post(\"/auth/register-store\")
+async def register_store(store_data: StoreCreate):
+    # Check if store exists
+    existing = await db.stores.find_one({\"email\": store_data.email})
+    if existing:
+        raise HTTPException(status_code=400, detail=\"Email already registered\")
+    
+    # Create store
+    store = Store(**store_data.model_dump(exclude={\"password\"}))
+    store_dict = store.model_dump()
+    store_dict['created_at'] = store_dict['created_at'].isoformat()
+    
+    await db.stores.insert_one(store_dict)
+    
+    # Create user account for store
+    user = User(
+        name=store_data.owner_name,
+        email=store_data.email,
+        phone=store_data.phone,
+        role=\"pharmacy\",
+        city=store_data.city
+    )
+    user_dict = user.model_dump()
+    user_dict['password_hash'] = hash_password(store_data.password)
+    user_dict['store_id'] = store.id
+    user_dict['created_at'] = user_dict['created_at'].isoformat()
+    
+    await db.users.insert_one(user_dict)
+    
+    token = create_access_token({\"sub\": user.id, \"role\": user.role})
+    
+    return {
+        \"user\": UserResponse(**user.model_dump()),
+        \"store\": store,
+        \"token\": token
+    }
+
+@api_router.post(\"/auth/login\")
+async def login(credentials: UserLogin):
+    user = await db.users.find_one({\"email\": credentials.email})
+    if not user or not verify_password(credentials.password, user['password_hash']):
+        raise HTTPException(status_code=401, detail=\"Invalid email or password\")
+    
+    token = create_access_token({\"sub\": user['id'], \"role\": user['role']})
+    
+    return {
+        \"user\": UserResponse(**{k: v for k, v in user.items() if k != 'password_hash'}),
+        \"token\": token
+    }
+
+@api_router.get(\"/auth/me\")
+async def get_me(current_user = Depends(get_current_user)):
+    return current_user
+
+# ==================== CUSTOMER ENDPOINTS ====================
+
+@api_router.get(\"/medicines/search\")
+async def search_medicines(q: str = \"\", city: str = \"Meerut\"):
+    query = {}
+    if q:
+        query[\"$or\"] = [
+            {\"name\": {\"$regex\": q, \"$options\": \"i\"}},
+            {\"salt_composition\": {\"$regex\": q, \"$options\": \"i\"}},
+            {\"brand\": {\"$regex\": q, \"$options\": \"i\"}}
+        ]
+    
+    medicines = await db.medicines.find(query, {\"_id\": 0}).to_list(100)
+    
+    # Get price range and store count for each medicine
+    for med in medicines:
+        inventory = await db.inventory.find({\"medicine_id\": med['id']}, {\"_id\": 0}).to_list(100)
+        if inventory:
+            prices = [inv['price'] for inv in inventory]
+            med['min_price'] = min(prices)
+            med['max_price'] = max(prices)
+            med['store_count'] = len(inventory)
+        else:
+            med['min_price'] = 0
+            med['max_price'] = 0
+            med['store_count'] = 0
+    
+    return medicines
+
+@api_router.get(\"/medicines/{medicine_id}/stores\")
+async def get_stores_with_medicine(medicine_id: str, city: str = \"Meerut\"):
+    # Get inventory items for this medicine
+    inventory_items = await db.inventory.find({\"medicine_id\": medicine_id}, {\"_id\": 0}).to_list(100)
+    
+    results = []
+    for inv in inventory_items:
+        store = await db.stores.find_one({\"id\": inv['store_id'], \"is_active\": True, \"city\": city}, {\"_id\": 0})
+        if store:
+            results.append({
+                \"store\": store,
+                \"inventory\": inv
+            })
+    
+    # Sort by price
+    results.sort(key=lambda x: x['inventory']['price'])
+    
+    return results
+
+@api_router.post(\"/orders\")
+async def create_order(order_data: OrderCreate, current_user = Depends(get_current_user)):
+    if current_user['role'] != 'customer':
+        raise HTTPException(status_code=403, detail=\"Only customers can place orders\")
+    
+    order = Order(**order_data.model_dump(), user_id=current_user['id'])
+    order_dict = order.model_dump()
+    order_dict['created_at'] = order_dict['created_at'].isoformat()
+    
+    await db.orders.insert_one(order_dict)
+    return order
+
+@api_router.get(\"/orders/my\")
+async def get_my_orders(current_user = Depends(get_current_user)):
+    orders = await db.orders.find({\"user_id\": current_user['id']}, {\"_id\": 0}).sort(\"created_at\", -1).to_list(100)
+    
+    # Enrich with medicine and store details
+    for order in orders:
+        medicine = await db.medicines.find_one({\"id\": order['medicine_id']}, {\"_id\": 0})
+        store = await db.stores.find_one({\"id\": order['store_id']}, {\"_id\": 0})
+        order['medicine'] = medicine
+        order['store'] = store
+    
+    return orders
+
+@api_router.post(\"/prescriptions/upload\")
+async def upload_prescription(file: UploadFile = File(...), current_user = Depends(get_current_user)):
+    # Read file and convert to base64 (mock storage)
+    contents = await file.read()
+    file_data = base64.b64encode(contents).decode('utf-8')
+    
+    prescription = {
+        \"id\": str(uuid.uuid4()),
+        \"user_id\": current_user['id'],
+        \"image_url\": f\"data:image/png;base64,{file_data[:100]}...\",  # Store first 100 chars for demo
+        \"filename\": file.filename,
+        \"uploaded_at\": datetime.now(timezone.utc).isoformat()
+    }
+    
+    await db.prescriptions.insert_one(prescription)
+    return {\"id\": prescription['id'], \"image_url\": prescription['image_url']}
+
+# ==================== PHARMACY ENDPOINTS ====================
+
+@api_router.get(\"/pharmacy/dashboard\")
+async def pharmacy_dashboard(current_user = Depends(get_current_user)):
+    if current_user['role'] != 'pharmacy':
+        raise HTTPException(status_code=403, detail=\"Pharmacy access only\")
+    
+    store = await db.stores.find_one({\"email\": current_user['email']}, {\"_id\": 0})
+    if not store:
+        raise HTTPException(status_code=404, detail=\"Store not found\")
+    
+    total_medicines = await db.inventory.count_documents({\"store_id\": store['id']})
+    out_of_stock = await db.inventory.count_documents({\"store_id\": store['id'], \"stock_qty\": {\"$lte\": 0}})
+    pending_orders = await db.orders.count_documents({\"store_id\": store['id'], \"status\": \"pending\"})
+    
+    return {
+        \"store\": store,
+        \"total_medicines\": total_medicines,
+        \"out_of_stock\": out_of_stock,
+        \"pending_orders\": pending_orders
+    }
+
+@api_router.get(\"/pharmacy/inventory\")
+async def get_pharmacy_inventory(current_user = Depends(get_current_user)):
+    if current_user['role'] != 'pharmacy':
+        raise HTTPException(status_code=403, detail=\"Pharmacy access only\")
+    
+    store = await db.stores.find_one({\"email\": current_user['email']}, {\"_id\": 0})
+    if not store:
+        raise HTTPException(status_code=404, detail=\"Store not found\")
+    
+    inventory = await db.inventory.find({\"store_id\": store['id']}, {\"_id\": 0}).to_list(1000)
+    
+    # Enrich with medicine details
+    for inv in inventory:
+        medicine = await db.medicines.find_one({\"id\": inv['medicine_id']}, {\"_id\": 0})
+        inv['medicine'] = medicine
+    
+    return inventory
+
+@api_router.post(\"/pharmacy/inventory\")
+async def add_pharmacy_inventory(inv_data: InventoryCreate, current_user = Depends(get_current_user)):
+    if current_user['role'] != 'pharmacy':
+        raise HTTPException(status_code=403, detail=\"Pharmacy access only\")
+    
+    store = await db.stores.find_one({\"email\": current_user['email']}, {\"_id\": 0})
+    if not store:
+        raise HTTPException(status_code=404, detail=\"Store not found\")
+    
+    inventory = Inventory(**inv_data.model_dump(), store_id=store['id'])
+    inv_dict = inventory.model_dump()
+    inv_dict['updated_at'] = inv_dict['updated_at'].isoformat()
+    
+    await db.inventory.insert_one(inv_dict)
+    return inventory
+
+@api_router.put(\"/pharmacy/inventory/{inventory_id}\")
+async def update_pharmacy_inventory(inventory_id: str, price: float = None, stock_qty: int = None, current_user = Depends(get_current_user)):
+    if current_user['role'] != 'pharmacy':
+        raise HTTPException(status_code=403, detail=\"Pharmacy access only\")
+    
+    store = await db.stores.find_one({\"email\": current_user['email']}, {\"_id\": 0})
+    if not store:
+        raise HTTPException(status_code=404, detail=\"Store not found\")
+    
+    update_data = {\"updated_at\": datetime.now(timezone.utc).isoformat()}
+    if price is not None:
+        update_data['price'] = price
+    if stock_qty is not None:
+        update_data['stock_qty'] = stock_qty
+    
+    result = await db.inventory.update_one(
+        {\"id\": inventory_id, \"store_id\": store['id']},
+        {\"$set\": update_data}
+    )
+    
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail=\"Inventory item not found\")
+    
+    return {\"message\": \"Inventory updated successfully\"}
+
+@api_router.get(\"/pharmacy/orders\")
+async def get_pharmacy_orders(current_user = Depends(get_current_user)):
+    if current_user['role'] != 'pharmacy':
+        raise HTTPException(status_code=403, detail=\"Pharmacy access only\")
+    
+    store = await db.stores.find_one({\"email\": current_user['email']}, {\"_id\": 0})
+    if not store:
+        raise HTTPException(status_code=404, detail=\"Store not found\")
+    
+    orders = await db.orders.find({\"store_id\": store['id']}, {\"_id\": 0}).sort(\"created_at\", -1).to_list(100)
+    
+    # Enrich with details
+    for order in orders:
+        medicine = await db.medicines.find_one({\"id\": order['medicine_id']}, {\"_id\": 0})
+        user = await db.users.find_one({\"id\": order['user_id']}, {\"_id\": 0, \"password_hash\": 0})
+        order['medicine'] = medicine
+        order['user'] = user
+    
+    return orders
+
+@api_router.put(\"/pharmacy/orders/{order_id}/status\")
+async def update_order_status(order_id: str, status: str, current_user = Depends(get_current_user)):
+    if current_user['role'] != 'pharmacy':
+        raise HTTPException(status_code=403, detail=\"Pharmacy access only\")
+    
+    store = await db.stores.find_one({\"email\": current_user['email']}, {\"_id\": 0})
+    if not store:
+        raise HTTPException(status_code=404, detail=\"Store not found\")
+    
+    result = await db.orders.update_one(
+        {\"id\": order_id, \"store_id\": store['id']},
+        {\"$set\": {\"status\": status}}
+    )
+    
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail=\"Order not found\")
+    
+    return {\"message\": f\"Order status updated to {status}\"}
+
+# ==================== ADMIN ENDPOINTS ====================
+
+@api_router.get(\"/admin/dashboard\")
+async def admin_dashboard(current_user = Depends(get_current_user)):
+    if current_user['role'] != 'admin':
+        raise HTTPException(status_code=403, detail=\"Admin access only\")
+    
+    total_stores = await db.stores.count_documents({})
+    active_stores = await db.stores.count_documents({\"is_active\": True})
+    total_users = await db.users.count_documents({\"role\": \"customer\"})
+    total_orders = await db.orders.count_documents({})
+    total_medicines = await db.medicines.count_documents({})
+    
+    return {
+        \"total_stores\": total_stores,
+        \"active_stores\": active_stores,
+        \"total_users\": total_users,
+        \"total_orders\": total_orders,
+        \"total_medicines\": total_medicines
+    }
+
+@api_router.get(\"/admin/stores\")
+async def get_all_stores(current_user = Depends(get_current_user)):
+    if current_user['role'] != 'admin':
+        raise HTTPException(status_code=403, detail=\"Admin access only\")
+    
+    stores = await db.stores.find({}, {\"_id\": 0}).to_list(1000)
+    return stores
+
+@api_router.put(\"/admin/stores/{store_id}/approve\")
+async def approve_store(store_id: str, is_active: bool, current_user = Depends(get_current_user)):
+    if current_user['role'] != 'admin':
+        raise HTTPException(status_code=403, detail=\"Admin access only\")
+    
+    result = await db.stores.update_one(
+        {\"id\": store_id},
+        {\"$set\": {\"is_active\": is_active}}
+    )
+    
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail=\"Store not found\")
+    
+    return {\"message\": f\"Store {'activated' if is_active else 'deactivated'} successfully\"}
+
+@api_router.get(\"/admin/medicines\")
+async def get_all_medicines(current_user = Depends(get_current_user)):
+    if current_user['role'] != 'admin':
+        raise HTTPException(status_code=403, detail=\"Admin access only\")
+    
+    medicines = await db.medicines.find({}, {\"_id\": 0}).to_list(1000)
+    return medicines
+
+@api_router.post(\"/admin/medicines\")
+async def create_medicine(medicine_data: MedicineBase, current_user = Depends(get_current_user)):
+    if current_user['role'] != 'admin':
+        raise HTTPException(status_code=403, detail=\"Admin access only\")
+    
+    medicine = Medicine(**medicine_data.model_dump())
+    med_dict = medicine.model_dump()
+    med_dict['created_at'] = med_dict['created_at'].isoformat()
+    
+    await db.medicines.insert_one(med_dict)
+    return medicine
+
+@api_router.get(\"/admin/orders\")
+async def get_all_orders(current_user = Depends(get_current_user)):
+    if current_user['role'] != 'admin':
+        raise HTTPException(status_code=403, detail=\"Admin access only\")
+    
+    orders = await db.orders.find({}, {\"_id\": 0}).sort(\"created_at\", -1).to_list(1000)
+    
+    # Enrich with details
+    for order in orders:
+        medicine = await db.medicines.find_one({\"id\": order['medicine_id']}, {\"_id\": 0})
+        store = await db.stores.find_one({\"id\": order['store_id']}, {\"_id\": 0})
+        user = await db.users.find_one({\"id\": order['user_id']}, {\"_id\": 0, \"password_hash\": 0})
+        order['medicine'] = medicine
+        order['store'] = store
+        order['user'] = user
+    
+    return orders
+
+@api_router.get(\"/admin/users\")
+async def get_all_users(current_user = Depends(get_current_user)):
+    if current_user['role'] != 'admin':
+        raise HTTPException(status_code=403, detail=\"Admin access only\")
+    
+    users = await db.users.find({}, {\"_id\": 0, \"password_hash\": 0}).to_list(1000)
+    return users
+
+# Include router
+app.include_router(api_router)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_methods=[\"*\"],
+    allow_headers=[\"*\"],
+)
+
+# Logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+@app.on_event(\"shutdown\")
+async def shutdown_db_client():
+    client.close()
+"
+Observation: Overwrite successful: /app/backend/server.py
